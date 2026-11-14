@@ -4,6 +4,10 @@ The format follows Keep a Changelog, and this project adheres to Semantic Versio
 
 ## Unreleased
 
+- The MKI on the wire: `context.for_mki_stream` makes a context with a master key table, and
+  `protect`, `unprotect`, `protect_rtcp` and `unprotect_rtcp` then write and read the MKI field and
+  select the keys per packet (RFC 3711 sec. 3.1, sec. 3.4, RFC 7714 sec. 8.2, sec. 9.2).
+
 - Profile table and negotiation policy, packet index and ROC estimate, replay window, the SRTP key
   derivation (AES-CM PRF, 128 and 256 bit) with SRTCP labels, AES-CM keystream and crypt, and AES-GCM IV
   formation, checked against RFC 3711 App. B.2 and B.3, RFC 6188 sec. 7 and RFC 7714 sec. 16 and 17.

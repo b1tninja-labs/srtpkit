@@ -23,7 +23,12 @@ Header extension encryption (RFC 6904) is opt-in for the AES-CM profiles: pass
 and derive the context's keys with ``header_extension=True``. The extension is encrypted before
 the tag is computed and decrypted only after it verifies (RFC 6904 sec. 3 paragraph 14).
 
-Not supported: the MKI and key derivation rates above zero.
+The MKI (RFC 3711 sec. 3.1, sec. 8.1) is carried when the context has a master key table
+(``context.for_mki_stream``): ``protect`` appends the context's active MKI after the encrypted
+portion and before the separate tag, and ``unprotect`` reads it from the packet, selects the keys it
+names and verifies under them, with the MKI itself outside the authenticated portion.
+
+Not supported: key derivation rates above zero.
 """
 
 from __future__ import annotations
@@ -31,12 +36,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 from collections.abc import Collection
+from dataclasses import replace
 from typing import Literal
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from . import aescm, gcm, hdrext
+from . import aescm, gcm, hdrext, mki
 from . import cryptex as cx
 from .context import StreamContext
 from .errors import AuthenticationError, KeyLifetimeError, ReplayError, SrtpError
@@ -123,6 +129,11 @@ def _unprotect_cryptex(packet: bytes, ctx: StreamContext, roc: int, index: int, 
     return cx.join(restored, plaintext[:count], plaintext[count:])
 
 
+def _separate_tag_length(profile: Profile) -> int:
+    """The octets of authentication tag after the MKI: none for AES-GCM (RFC 7714 sec. 8.2)."""
+    return 0 if profile.cipher == "AES_GCM" else profile.srtp_tag_bits // 8
+
+
 def protect(
     packet: bytes,
     ctx: StreamContext,
@@ -142,7 +153,25 @@ def protect(
     ``encrypted_extensions`` names the RFC 8285 element IDs whose bodies RFC 6904 encrypts; the
     context needs ``header`` keys, and the profile must be AES-CM. It cannot be combined with
     ``cryptex`` (RFC 9335 sec. 5 paragraph 5).
+
+    When the context has an MKI table the context's active MKI is written between the payload and
+    the tag (RFC 3711 sec. 3.3 step 6); see :func:`srtpkit.context.for_mki_stream`.
     """
+    out = _protect(packet, ctx, cryptex=cryptex, encrypted_extensions=encrypted_extensions)
+    if ctx.mki_keys is None:
+        return out
+    if ctx.mki is None:
+        raise SrtpError("the context has an MKI table but no active MKI")
+    return mki.attach(out, ctx.mki, _separate_tag_length(ctx.keys.profile))
+
+
+def _protect(
+    packet: bytes,
+    ctx: StreamContext,
+    *,
+    cryptex: bool,
+    encrypted_extensions: Collection[int],
+) -> bytes:
     profile = ctx.keys.profile
     header_keys = _header_keys(ctx, encrypted_extensions, cryptex)
     if cryptex:
@@ -189,7 +218,28 @@ def unprotect(
 
     ``encrypted_extensions`` is as for :func:`protect`; the extension is decrypted after the tag
     verifies and never before.
+
+    When the context has an MKI table the MKI is read from the packet first (RFC 3711 sec. 3.3
+    step 3) and the keys it names are used; an identifier with no master key raises
+    ``UnknownMkiError`` before anything else happens, and the context changes only on success.
     """
+    if ctx.mki_keys is not None:
+        length = ctx.mki_keys.mki_length
+        if length is None:
+            raise SrtpError("the context's MKI table has no keys")
+        tag = _separate_tag_length(ctx.keys.profile)
+        identifier, packet = mki.detach(packet, length, tag, 12 + tag)
+        ctx = replace(ctx, keys=mki.keys_for(ctx, identifier))
+    return _unprotect(packet, ctx, cryptex=cryptex, encrypted_extensions=encrypted_extensions)
+
+
+def _unprotect(
+    packet: bytes,
+    ctx: StreamContext,
+    *,
+    cryptex: Literal["off", "accept", "require"],
+    encrypted_extensions: Collection[int],
+) -> bytes:
     profile = ctx.keys.profile
     header_keys = _header_keys(ctx, encrypted_extensions, cryptex != "off")
     header = parse_header(packet)

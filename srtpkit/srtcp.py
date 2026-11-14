@@ -21,11 +21,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import struct
+from dataclasses import replace
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from . import aescm, gcm
+from . import aescm, gcm, mki
 from .context import StreamContext
 from .errors import AuthenticationError, KeyLifetimeError, ReplayError, SrtpError
 
@@ -56,12 +57,28 @@ def _crypt(ctx: StreamContext, index: int, data: bytes) -> bytes:
     return aescm.crypt(keys.encryption_key, keys.salt, ctx.ssrc, index, data)
 
 
+def _separate_tag_length(ctx: StreamContext) -> int:
+    """The octets of authentication tag after the MKI: none for AES-GCM (RFC 7714 sec. 9.2)."""
+    return 0 if ctx.keys.profile.cipher == "AES_GCM" else _TAG_BYTES
+
+
 def protect_rtcp(packet: bytes, ctx: StreamContext, *, encrypt: bool = True) -> bytes:
     """Protect one RTCP compound packet, returning the SRTCP packet (RFC 3711 sec. 3.4).
 
     ``encrypt=False`` sets the E-flag to 0 and sends the payload in the clear, still
-    authenticated. The SSRC of the first RTCP packet must be the context's.
+    authenticated. The SSRC of the first RTCP packet must be the context's. When the context has
+    an MKI table the active MKI follows the E flag and index, before the tag (sec. 3.4), outside
+    the authenticated portion.
     """
+    out = _protect(packet, ctx, encrypt)
+    if ctx.mki_keys is None:
+        return out
+    if ctx.mki is None:
+        raise SrtpError("the context has an MKI table but no active MKI")
+    return mki.attach(out, ctx.mki, _separate_tag_length(ctx))
+
+
+def _protect(packet: bytes, ctx: StreamContext, encrypt: bool) -> bytes:
     profile = ctx.keys.profile
     if _ssrc(packet) != ctx.ssrc:
         raise SrtpError("the packet's SSRC is not the context's")
@@ -89,8 +106,20 @@ def unprotect_rtcp(packet: bytes, ctx: StreamContext) -> bytes:
     """Verify and decrypt one SRTCP packet, returning the RTCP packet (RFC 3711 sec. 3.4).
 
     Raises ``ReplayError``, ``AuthenticationError`` or ``SrtpError`` as ``transform.unprotect``
-    does; the replay window moves only after the tag verified.
+    does; the replay window moves only after the tag verified. When the context has an MKI table
+    the MKI is read from the packet and the keys it names are used (``UnknownMkiError`` if none).
     """
+    if ctx.mki_keys is not None:
+        length = ctx.mki_keys.mki_length
+        if length is None:
+            raise SrtpError("the context's MKI table has no keys")
+        tag = _separate_tag_length(ctx)
+        identifier, packet = mki.detach(packet, length, tag, _HEADER + 4 + tag)
+        ctx = replace(ctx, keys=mki.keys_for(ctx, identifier))
+    return _unprotect(packet, ctx)
+
+
+def _unprotect(packet: bytes, ctx: StreamContext) -> bytes:
     profile = ctx.keys.profile
     gcm_mode = profile.cipher == "AES_GCM"
     trailer = profile.aead_tag_bytes + 4 if gcm_mode else 4 + _TAG_BYTES

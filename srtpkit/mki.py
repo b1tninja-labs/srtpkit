@@ -6,11 +6,15 @@ master key, an MKI value (sec. 3.2.1). This module is the lookup: a :class:`Mast
 one fixed identifier length, and :func:`select_key`, which takes the identifier read from a packet
 and derives that master key's session keys.
 
-What this module does not do: carry the MKI on the wire. :mod:`srtpkit.transform` still writes and
-reads packets with no MKI field (see ROADMAP.md, row ``mki.wire``), and the <From, To> alternative
-of sec. 8.1.1 is not supported. The MKI is not integrity protected by itself (sec. 3.1), so a
-caller learns the identifier from an unauthenticated packet: an unknown identifier is refused, and
-an identifier that selects a key still has to pass the authentication tag check under that key.
+The wire format is :func:`attach` and :func:`detach`, which :mod:`srtpkit.transform` and
+:mod:`srtpkit.srtcp` call when the context has a table (``context.for_mki_stream``). The MKI goes
+after the encrypted portion and before the separate authentication tag (RFC 3711 sec. 3.1; for
+AES-GCM, which has no separate tag, after the cipher, RFC 7714 sec. 8.2) and, in SRTCP, after the
+E flag and index (RFC 3711 sec. 3.4, RFC 7714 sec. 9.2). It is outside the authenticated portion,
+so the tag is computed and checked as if it were absent. The <From, To> alternative of sec. 8.1.1
+is not supported. The MKI is not integrity protected by itself (sec. 3.1), so a receiver learns the
+identifier from an unauthenticated packet: an unknown identifier is refused, and an identifier that
+selects a key still has to pass the authentication tag check under that key.
 """
 
 from __future__ import annotations
@@ -18,11 +22,19 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-from .context import StreamKeys, derive_stream_keys
+from .context import StreamContext, StreamKeys, derive_stream_keys
 from .errors import SrtpError
 from .params import Profile
 
-__all__ = ["MasterKey", "MasterKeys", "UnknownMkiError", "select_key"]
+__all__ = [
+    "MasterKey",
+    "MasterKeys",
+    "UnknownMkiError",
+    "attach",
+    "detach",
+    "keys_for",
+    "select_key",
+]
 
 
 class UnknownMkiError(SrtpError):
@@ -119,3 +131,44 @@ def select_key(
     return derive_stream_keys(
         keys.profile, entry.master_key, entry.master_salt, header_extension=header_extension
     )
+
+
+def attach(packet: bytes, mki: bytes, tag_length: int) -> bytes:
+    """Insert ``mki`` before the last ``tag_length`` octets of a protected packet (sec. 3.3 step 6).
+
+    ``tag_length`` is the length of the separate authentication tag that ends the packet: zero for
+    AES-GCM SRTP and SRTCP, whose tag is part of the cipher.
+    """
+    cut = len(packet) - tag_length
+    return packet[:cut] + mki + packet[cut:]
+
+
+def detach(packet: bytes, length: int, tag_length: int, minimum: int) -> tuple[bytes, bytes]:
+    """Split the MKI out of a received packet: ``(mki, packet without it)`` (sec. 3.3 step 8).
+
+    ``minimum`` is the shortest packet that has everything but the MKI; a packet shorter than that
+    plus the MKI is refused, so the slice below cannot reach into the header.
+    """
+    if len(packet) < minimum + length:
+        raise SrtpError("the packet is shorter than its header, MKI and tag")
+    cut = len(packet) - tag_length
+    return packet[cut - length : cut], packet[: cut - length] + packet[cut:]
+
+
+def keys_for(ctx: StreamContext, mki: bytes) -> StreamKeys:
+    """The session keys the MKI names, derived once per master key and cached on the context.
+
+    The lookup in the table happens every time, so a retired or replaced master key stops working
+    at once; the cache is only the derivation (which costs AES calls) keyed by the entry it came
+    from.
+    """
+    table = ctx.mki_keys
+    if table is None:
+        raise ValueError("this context has no MKI table")
+    entry = table.get(mki)
+    cached = ctx.mki_cache.get(mki)
+    if cached is not None and cached[0] == entry:
+        return cached[1]
+    keys = select_key(mki, table, header_extension=ctx.keys.header is not None)
+    ctx.mki_cache[mki] = (entry, keys)
+    return keys

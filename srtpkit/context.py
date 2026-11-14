@@ -7,8 +7,9 @@ and for SRTCP the next index to send and its own replay window (sec. 3.4: a sepa
 Policy decisions, each pinned by a test:
 
 * ``derive_stream_keys`` runs the key derivation once, with a key derivation rate of zero, which is
-  the only rate RFC 5764 sec. 4.1.2 allows for DTLS-SRTP. A re-derivation rate and the MKI are not
-  supported.
+  the only rate RFC 5764 sec. 4.1.2 allows for DTLS-SRTP. A re-derivation rate is not supported.
+* The MKI (``for_mki_stream``): the indicator and the fixed length are set once, from the table;
+  the sender writes its active MKI, the receiver selects the keys each packet's MKI names.
 * The sender and the receiver use the same object: ``protect`` estimates the index from the same
   ``(ROC, s_l)`` pair the receiver would, and updates it after every packet, which gives the
   sender-side rule of sec. 3.3.1 paragraph 2 (ROC increments when SEQ wraps).
@@ -20,6 +21,7 @@ Policy decisions, each pinned by a test:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from .hdrext import derive_header_keys
 from .index import IndexState
@@ -27,7 +29,10 @@ from .kdf import SessionKeys, derive_session_keys
 from .params import Profile
 from .replay import ReplayWindow
 
-__all__ = ["StreamContext", "StreamKeys", "derive_stream_keys", "for_stream"]
+if TYPE_CHECKING:
+    from .mki import MasterKey, MasterKeys
+
+__all__ = ["StreamContext", "StreamKeys", "derive_stream_keys", "for_mki_stream", "for_stream"]
 
 
 @dataclass(frozen=True)
@@ -70,12 +75,33 @@ class StreamContext:
     srtcp_replay: ReplayWindow = field(default_factory=ReplayWindow)
     srtp_packets: int = 0
     srtcp_packets: int = 0
+    # The MKI of RFC 3711 sec. 3.2.1: when ``mki_keys`` is set the MKI indicator is one, every packet
+    # carries an MKI of ``mki_keys.mki_length`` octets, a sender writes ``mki``, and a receiver
+    # selects the keys the received MKI names (:mod:`srtpkit.mki`). ``keys`` are the sender's keys.
+    mki_keys: MasterKeys | None = field(default=None, repr=False)
+    mki: bytes | None = None
+    mki_cache: dict[bytes, tuple[MasterKey, StreamKeys]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     def rekey(self, keys: StreamKeys) -> None:
         """Switch to new keys, keeping the ROC, s_l, replay lists and SRTCP index."""
         self.keys = keys
         self.srtp_packets = 0
         self.srtcp_packets = 0
+
+    def use_mki(self, mki: bytes) -> None:
+        """Make ``mki`` the master key this sender protects with (RFC 3711 sec. 8.1 re-keying).
+
+        The keys come from the context's table (``UnknownMkiError`` if it has no such entry) and the
+        switch is a :meth:`rekey`: the ROC, the replay lists and the SRTCP index carry over.
+        """
+        from .mki import select_key
+
+        if self.mki_keys is None:
+            raise ValueError("this context has no MKI table")
+        self.rekey(select_key(mki, self.mki_keys, header_extension=self.keys.header is not None))
+        self.mki = mki
 
 
 def for_stream(ssrc: int, keys: StreamKeys, *, window: int = 128) -> StreamContext:
@@ -87,3 +113,27 @@ def for_stream(ssrc: int, keys: StreamKeys, *, window: int = 128) -> StreamConte
     if not 0 <= ssrc < 1 << 32:
         raise ValueError("an SSRC is 32 bits")
     return StreamContext(ssrc, keys, replay=ReplayWindow(window), srtcp_replay=ReplayWindow(window))
+
+
+def for_mki_stream(
+    ssrc: int,
+    table: MasterKeys,
+    active: bytes,
+    *,
+    window: int = 128,
+    header_extension: bool = False,
+) -> StreamContext:
+    """Make the context of stream ``ssrc`` with the MKI indicator set (RFC 3711 sec. 3.2.1).
+
+    ``table`` holds the master keys, each named by an MKI of the table's one fixed length.
+    ``active`` is the MKI a sender writes into its packets; a receiver reads the MKI from each
+    packet instead and only needs ``active`` to name some entry. Packets are written and read with
+    the MKI field by :func:`srtpkit.transform.protect` and friends once the context has a table.
+    """
+    from .mki import select_key
+
+    keys = select_key(active, table, header_extension=header_extension)
+    ctx = for_stream(ssrc, keys, window=window)
+    ctx.mki_keys = table
+    ctx.mki = active
+    return ctx
