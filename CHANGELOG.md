@@ -4,6 +4,11 @@ The format follows Keep a Changelog, and this project adheres to Semantic Versio
 
 ## Unreleased
 
+- Security (review D1 finding 7): `protect` and `protect_rtcp` refuse an index already protected
+  under the same keys (`NonceReuseError`; start a new key with `StreamContext.rekey`), and the
+  SRTCP replay window now measures modulo 2^31, so a receiver keeps accepting packets after the
+  sender's index wraps (it refused every one before). `ReplayWindow` takes a `bits` argument.
+
 - The MKI on the wire: `context.for_mki_stream` makes a context with a master key table, and
   `protect`, `unprotect`, `protect_rtcp` and `unprotect_rtcp` then write and read the MKI field and
   select the keys per packet (RFC 3711 sec. 3.1, sec. 3.4, RFC 7714 sec. 8.2, sec. 9.2).

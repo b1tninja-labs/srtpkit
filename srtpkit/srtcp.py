@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from . import aescm, gcm, mki
 from .context import StreamContext
-from .errors import AuthenticationError, KeyLifetimeError, ReplayError, SrtpError
+from .errors import AuthenticationError, KeyLifetimeError, NonceReuseError, ReplayError, SrtpError
 
 __all__ = ["protect_rtcp", "unprotect_rtcp"]
 
@@ -85,6 +85,11 @@ def _protect(packet: bytes, ctx: StreamContext, encrypt: bool) -> bytes:
     if ctx.srtcp_packets >= profile.max_srtcp_packets:
         raise KeyLifetimeError("the key has protected its maximum number of SRTCP packets")
     index = ctx.srtcp_index
+    if not ctx.srtcp_sent.check(index):
+        raise NonceReuseError(
+            f"SRTCP index {index:#x} was already protected under this key: protecting it "
+            "again repeats the keystream and, for AES-GCM, the IV. Use ctx.rekey() with new keys"
+        )
     word = struct.pack(">I", (_E_FLAG if encrypt else 0) | index)
     head, body = packet[:_HEADER], packet[_HEADER:]
     if profile.cipher == "AES_GCM":
@@ -97,6 +102,7 @@ def _protect(packet: bytes, ctx: StreamContext, encrypt: bool) -> bytes:
     else:
         sealed = head + (_crypt(ctx, index, body) if encrypt else body) + word
         out = sealed + _tag(ctx, sealed)
+    ctx.srtcp_sent.accept(index)
     ctx.srtcp_index = (index + 1) % (1 << 31)
     ctx.srtcp_packets += 1
     return out

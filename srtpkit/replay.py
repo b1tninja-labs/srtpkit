@@ -4,7 +4,8 @@
 integer. ``check`` never mutates; ``accept`` is called only after the packet authenticated
 (RFC 3711 sec. 3.3.2 paragraphs 3 and 4), so a forged packet cannot advance the window.
 
-Distances are measured modulo 2^48 in the signed sense. That matters at the start of a session:
+Distances are measured modulo 2^``bits`` in the signed sense: 48 for SRTP indices, 31 for SRTCP
+indices, which wrap modulo 2^31 (RFC 3711 sec. 3.4) and would otherwise look 2^31 behind. That matters at the start of a session:
 a late packet from just before the first one seen is estimated with v = ROC-1 = 2^32-1, an index
 near 2^48, and is a small negative distance rather than a leap forward.
 """
@@ -15,7 +16,6 @@ __all__ = ["INDEX_BITS", "MIN_WINDOW_SIZE", "ReplayWindow", "check"]
 
 INDEX_BITS = 48
 MIN_WINDOW_SIZE = 64  # RFC 3711 sec. 3.3.2: SRTP-WINDOW-SIZE "MUST be at least 64"
-_MODULUS = 1 << INDEX_BITS
 
 
 class ReplayWindow:
@@ -25,24 +25,27 @@ class ReplayWindow:
     and not yet received. An index ``size`` or more behind is treated as already received.
     """
 
-    def __init__(self, size: int = 128) -> None:
+    def __init__(self, size: int = 128, bits: int = INDEX_BITS) -> None:
         if size < MIN_WINDOW_SIZE:
             raise ValueError(f"replay window size must be at least {MIN_WINDOW_SIZE}")
+        if not MIN_WINDOW_SIZE.bit_length() <= bits <= INDEX_BITS:
+            raise ValueError("the index width is between 7 and 48 bits")
         self.size = size
+        self.bits = bits
         self.highest: int | None = None
         self._bitmap = 0  # bit k set: index (highest - k) was received
 
-    @staticmethod
-    def _delta(index: int, highest: int) -> int:
-        if not 0 <= index < _MODULUS:
-            raise ValueError("packet index is a 48-bit value")
-        return ((index - highest + (_MODULUS >> 1)) % _MODULUS) - (_MODULUS >> 1)
+    def _delta(self, index: int, highest: int) -> int:
+        modulus = 1 << self.bits
+        if not 0 <= index < modulus:
+            raise ValueError(f"packet index is a {self.bits}-bit value")
+        return ((index - highest + (modulus >> 1)) % modulus) - (modulus >> 1)
 
     def check(self, index: int) -> bool:
         """True if ``index`` may be accepted. Does not change the window."""
         if self.highest is None:
-            if not 0 <= index < _MODULUS:
-                raise ValueError("packet index is a 48-bit value")
+            if not 0 <= index < 1 << self.bits:
+                raise ValueError(f"packet index is a {self.bits}-bit value")
             return True
         delta = self._delta(index, self.highest)
         if delta > 0:

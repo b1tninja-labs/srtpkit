@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__all__ = ["AuthenticationError", "KeyLifetimeError", "ReplayError", "SrtpError"]
+__all__ = ["AuthenticationError", "KeyLifetimeError", "NonceReuseError", "ReplayError", "SrtpError"]
 
 
 class SrtpError(ValueError):
@@ -15,6 +15,11 @@ class AuthenticationError(SrtpError):
 
 class ReplayError(SrtpError):
     """The packet index was already received or is behind the replay window (sec. 3.3.2)."""
+
+
+class NonceReuseError(SrtpError):
+    """The packet index was already protected under this key, so protecting it again would repeat
+    the keystream (and, for AES-GCM, the IV). Start a new key with ``StreamContext.rekey``."""
 
 
 class KeyLifetimeError(SrtpError):

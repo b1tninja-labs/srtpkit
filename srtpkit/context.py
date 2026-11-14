@@ -72,7 +72,13 @@ class StreamContext:
     index: IndexState = field(default_factory=IndexState)
     replay: ReplayWindow = field(default_factory=ReplayWindow)
     srtcp_index: int = 0
-    srtcp_replay: ReplayWindow = field(default_factory=ReplayWindow)
+    # SRTCP indices are 31 bits and wrap modulo 2^31 (sec. 3.4), so their window is 31 bits wide.
+    srtcp_replay: ReplayWindow = field(default_factory=lambda: ReplayWindow(bits=31))
+    # The indices this sender has protected under the current keys, so an index is never used
+    # twice: the AES-CM keystream and the AES-GCM IV depend on (SSRC, index) alone. A new key
+    # (``rekey`` with different keys) starts empty lists. Not the receiver's replay lists.
+    sent: ReplayWindow = field(default_factory=ReplayWindow, repr=False)
+    srtcp_sent: ReplayWindow = field(default_factory=lambda: ReplayWindow(bits=31), repr=False)
     srtp_packets: int = 0
     srtcp_packets: int = 0
     # The MKI of RFC 3711 sec. 3.2.1: when ``mki_keys`` is set the MKI indicator is one, every packet
@@ -85,10 +91,20 @@ class StreamContext:
     )
 
     def rekey(self, keys: StreamKeys) -> None:
-        """Switch to new keys, keeping the ROC, s_l, replay lists and SRTCP index."""
+        """Switch to new keys, keeping the ROC, s_l, replay lists and SRTCP index.
+
+        Different keys start a new index space for the sender: the lists of indices already
+        protected are emptied and the packet counters restart. Passing the keys the context
+        already has changes nothing, because a repeated key is not a new one and the indices it
+        has protected stay used.
+        """
+        if keys == self.keys:
+            return
         self.keys = keys
         self.srtp_packets = 0
         self.srtcp_packets = 0
+        self.sent = ReplayWindow(self.sent.size)
+        self.srtcp_sent = ReplayWindow(self.srtcp_sent.size, bits=31)
 
     def use_mki(self, mki: bytes) -> None:
         """Make ``mki`` the master key this sender protects with (RFC 3711 sec. 8.1 re-keying).
@@ -112,7 +128,14 @@ def for_stream(ssrc: int, keys: StreamKeys, *, window: int = 128) -> StreamConte
     """
     if not 0 <= ssrc < 1 << 32:
         raise ValueError("an SSRC is 32 bits")
-    return StreamContext(ssrc, keys, replay=ReplayWindow(window), srtcp_replay=ReplayWindow(window))
+    return StreamContext(
+        ssrc,
+        keys,
+        replay=ReplayWindow(window),
+        srtcp_replay=ReplayWindow(window, bits=31),
+        sent=ReplayWindow(window),
+        srtcp_sent=ReplayWindow(window, bits=31),
+    )
 
 
 def for_mki_stream(

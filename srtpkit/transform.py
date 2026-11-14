@@ -45,7 +45,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from . import aescm, gcm, hdrext, mki
 from . import cryptex as cx
 from .context import StreamContext
-from .errors import AuthenticationError, KeyLifetimeError, ReplayError, SrtpError
+from .errors import AuthenticationError, KeyLifetimeError, NonceReuseError, ReplayError, SrtpError
 from .index import estimate, update
 from .kdf import SessionKeys
 from .params import Profile
@@ -144,7 +144,13 @@ def protect(
     """Protect one RTP packet, returning the SRTP packet (RFC 3711 sec. 3.3, RFC 7714 sec. 8).
 
     The packet's SSRC must be the context's. Raises ``KeyLifetimeError`` once the key has
-    protected the profile's maximum number of packets (sec. 3.3.1 paragraph 10).
+    protected the profile's maximum number of packets (sec. 3.3.1 paragraph 10), and
+    ``NonceReuseError`` when the packet's index was already protected under this key: the AES-CM
+    keystream and the AES-GCM IV are functions of the SSRC and the index alone, so a second
+    payload at one index leaks the XOR of the plaintexts (and, for GCM, the authentication key).
+    An index never used but behind the highest by less than the window is accepted, because
+    pacing may reorder; one behind the window is refused, its history being unknown. Start a new
+    index space with ``ctx.rekey`` and different keys.
 
     ``cryptex=True`` applies RFC 9335 to a packet that has CSRC identifiers or a header
     extension: both are encrypted and the extension tag becomes 0xC0DE or 0xC2DE. A packet with
@@ -182,6 +188,12 @@ def _protect(
     if ctx.srtp_packets >= profile.max_srtp_packets:
         raise KeyLifetimeError("the key has protected its maximum number of SRTP packets")
     roc, index = estimate(ctx.index, header.sequence)
+    if not ctx.sent.check(index):
+        raise NonceReuseError(
+            f"SRTP index {index:#x} was already protected under this key (or is behind the "
+            "window of indices this sender can vouch for): protecting it again repeats the "
+            "keystream and, for AES-GCM, the IV. Use ctx.rekey() with new keys to start over"
+        )
     head, payload = packet[: header.header_length], packet[header.header_length :]
     if header_keys is not None:
         head = hdrext.apply(head, header_keys, ctx.ssrc, index, encrypted_extensions)
@@ -194,6 +206,7 @@ def _protect(
         sealed = head + _crypt(profile, ctx, index, payload)
         out = sealed + _auth_tag(profile, ctx.keys.srtp.authentication_key, sealed, roc)
     update(ctx.index, roc, header.sequence)
+    ctx.sent.accept(index)
     ctx.srtp_packets += 1
     return out
 
