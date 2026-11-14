@@ -10,9 +10,13 @@ Policy decisions, each pinned by a test:
   the only rate RFC 5764 sec. 4.1.2 allows for DTLS-SRTP. A re-derivation rate is not supported.
 * The MKI (``for_mki_stream``): the indicator and the fixed length are set once, from the table;
   the sender writes its active MKI, the receiver selects the keys each packet's MKI names.
-* The sender and the receiver use the same object: ``protect`` estimates the index from the same
-  ``(ROC, s_l)`` pair the receiver would, and updates it after every packet, which gives the
-  sender-side rule of sec. 3.3.1 paragraph 2 (ROC increments when SEQ wraps).
+* One object serves both directions, each with its own ROC and s_l: ``protect`` estimates the
+  index from ``send_index`` and updates it after every packet, which gives the sender-side rule of
+  sec. 3.3.1 paragraph 2 (ROC increments when SEQ wraps), and ``unprotect`` does the same with
+  ``index``, the receiver's pair, which a receiver joining a session in progress is given out of
+  band. SRTCP always had separate sender and receiver state (``srtcp_index``, ``srtcp_replay``).
+  The keys are one set: a context used both ways is a loopback, and a real session derives one
+  context per direction.
 * Re-keying keeps the ROC and the SRTCP index (sec. 3.3.1 paragraph 9, sec. 3.4 paragraph 8):
   :meth:`StreamContext.rekey` replaces only the keys. The packet counters that bound a key's life
   restart, because they count packets under one key.
@@ -69,7 +73,11 @@ class StreamContext:
 
     ssrc: int
     keys: StreamKeys
+    # The two directions keep their own (ROC, s_l): ``index`` is the receiver's, moved only by
+    # ``unprotect``, and ``send_index`` is the sender's, moved only by ``protect`` (round-18 review E
+    # finding 6). A context used both ways therefore estimates each direction from its own packets.
     index: IndexState = field(default_factory=IndexState)
+    send_index: IndexState = field(default_factory=IndexState)
     replay: ReplayWindow = field(default_factory=ReplayWindow)
     srtcp_index: int = 0
     # SRTCP indices are 31 bits and wrap modulo 2^31 (sec. 3.4), so their window is 31 bits wide.
@@ -78,6 +86,12 @@ class StreamContext:
     # twice: the AES-CM keystream and the AES-GCM IV depend on (SSRC, index) alone. A new key
     # (``rekey`` with different keys) starts empty lists. Not the receiver's replay lists.
     sent: ReplayWindow = field(default_factory=ReplayWindow, repr=False)
+    # For each index in the ``sent`` window, a digest of everything the protected packet depends on
+    # (the packet, whether Cryptex was asked for, the encrypted extension IDs). The same input at
+    # the same index gives the same output under one key, so protecting it again (a plain
+    # retransmission) reveals nothing; a different input at the index is nonce reuse. Pruned to
+    # about twice the window.
+    sent_digests: dict[int, bytes] = field(default_factory=dict, repr=False, compare=False)
     srtcp_sent: ReplayWindow = field(default_factory=lambda: ReplayWindow(bits=31), repr=False)
     srtp_packets: int = 0
     srtcp_packets: int = 0
@@ -104,6 +118,7 @@ class StreamContext:
         self.srtp_packets = 0
         self.srtcp_packets = 0
         self.sent = ReplayWindow(self.sent.size)
+        self.sent_digests = {}
         self.srtcp_sent = ReplayWindow(self.srtcp_sent.size, bits=31)
 
     def use_mki(self, mki: bytes) -> None:
@@ -124,7 +139,8 @@ def for_stream(ssrc: int, keys: StreamKeys, *, window: int = 128) -> StreamConte
     """Make the context of stream ``ssrc`` under ``keys``, ROC 0 (RFC 3711 sec. 3.2, sec. 3.3.1).
 
     ``window`` is the replay window size, at least 64 (sec. 3.3.2). A receiver joining a session
-    in progress sets ``ctx.index.roc`` to the current value it was given out of band.
+    in progress sets ``ctx.index.roc`` to the current value it was given out of band (a sender
+    resuming after a restart sets ``ctx.send_index.roc``).
     """
     if not 0 <= ssrc < 1 << 32:
         raise ValueError("an SSRC is 32 bits")

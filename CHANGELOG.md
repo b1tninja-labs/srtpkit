@@ -4,6 +4,11 @@ The format follows Keep a Changelog, and this project adheres to Semantic Versio
 
 ## Unreleased
 
+- Breaking (round-18 review E finding 6): a `StreamContext` keeps the sender's rollover state in
+  `send_index` and the receiver's in `index`; `protect` used to move `index`, so code that set or
+  read `ctx.index` on a sending context uses `ctx.send_index` now. Protecting the very same packet
+  twice (a plain retransmission) is no longer a `NonceReuseError`; a different payload, header or
+  option at an index still is, and so is any packet behind the window.
 - Security (review D1 finding 7): `protect` and `protect_rtcp` refuse an index already protected
   under the same keys (`NonceReuseError`; start a new key with `StreamContext.rekey`), and the
   SRTCP replay window now measures modulo 2^31, so a receiver keeps accepting packets after the

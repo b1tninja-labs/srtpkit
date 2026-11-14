@@ -48,7 +48,8 @@ def test_rfc7714_section16_protect():
     for profile_id, key, expected in ((0x0007, KEY128, SRTP_128), (0x0008, KEY256, SRTP_256)):
         ctx = for_stream(SSRC, explicit(profile_id, key))
         assert protect(RTP, ctx) == expected  # sec. 16.1.1 and sec. 16.2.1 "Encrypted and tagged"
-        assert ctx.index.s_l == 0xF17B
+        assert ctx.send_index.s_l == 0xF17B
+        assert ctx.index.s_l is None  # sending does not move the receiver's state
         assert ctx.srtp_packets == 1
 
 
@@ -120,10 +121,10 @@ def test_srtp_aes_cm_matches_the_oracle_and_roundtrips():
 
 def test_rollover_counter_is_in_the_tag_and_both_sides_agree():
     sender, receiver, keys = cm_pair()
-    sender.index.s_l = 0xFFFE  # a stream near the end of its sequence space
+    sender.send_index.s_l = 0xFFFE  # a stream near the end of its sequence space
     receiver.index.s_l = 0xFFFE
     sent = [protect(rtp_packet(seq), sender) for seq in (0xFFFF, 0, 1)]
-    assert sender.index.roc == 1
+    assert sender.send_index.roc == 1
     assert sent[1] == oracle_protect(rtp_packet(0), 1, 10, keys.srtp.authentication_key)
     for seq, sealed in zip((0xFFFF, 0, 1), sent, strict=True):
         assert unprotect(sealed, receiver) == rtp_packet(seq)

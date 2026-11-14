@@ -41,6 +41,12 @@ class ReplayWindow:
             raise ValueError(f"packet index is a {self.bits}-bit value")
         return ((index - highest + (modulus >> 1)) % modulus) - (modulus >> 1)
 
+    def behind(self, index: int) -> int | None:
+        """How far ``index`` is behind the highest seen: ``None`` before any, negative when ahead."""
+        if self.highest is None:
+            return None
+        return -self._delta(index, self.highest)
+
     def check(self, index: int) -> bool:
         """True if ``index`` may be accepted. Does not change the window."""
         if self.highest is None:

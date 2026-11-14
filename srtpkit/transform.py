@@ -129,6 +129,13 @@ def _unprotect_cryptex(packet: bytes, ctx: StreamContext, roc: int, index: int, 
     return cx.join(restored, plaintext[:count], plaintext[count:])
 
 
+def _input_digest(packet: bytes, cryptex: bool, encrypted_extensions: Collection[int]) -> bytes:
+    """What the protected packet depends on besides the key and the index (see ``sent_digests``)."""
+    extensions = ",".join(str(i) for i in sorted(set(encrypted_extensions))).encode("ascii")
+    framing = len(packet).to_bytes(4, "big") + bytes([cryptex]) + len(extensions).to_bytes(4, "big")
+    return hashlib.sha256(framing + packet + extensions).digest()
+
+
 def _separate_tag_length(profile: Profile) -> int:
     """The octets of authentication tag after the MKI: none for AES-GCM (RFC 7714 sec. 8.2)."""
     return 0 if profile.cipher == "AES_GCM" else profile.srtp_tag_bits // 8
@@ -145,10 +152,15 @@ def protect(
 
     The packet's SSRC must be the context's. Raises ``KeyLifetimeError`` once the key has
     protected the profile's maximum number of packets (sec. 3.3.1 paragraph 10), and
-    ``NonceReuseError`` when the packet's index was already protected under this key: the AES-CM
-    keystream and the AES-GCM IV are functions of the SSRC and the index alone, so a second
-    payload at one index leaks the XOR of the plaintexts (and, for GCM, the authentication key).
-    An index never used but behind the highest by less than the window is accepted, because
+    ``NonceReuseError`` when the packet's index was already protected under this key with
+    different input: the AES-CM keystream and the AES-GCM IV are functions of the SSRC and the
+    index alone, so a second payload at one index leaks the XOR of the plaintexts (and, for GCM,
+    the authentication key). The very same packet again (a plain retransmission, same header, same
+    payload, same options) is not reuse: the keystream or IV meets the same plaintext and the output
+    is bit for bit the first one, so nothing new is revealed. The sender tells the two apart by a
+    digest of the input kept for each index in the window (``ctx.sent_digests``); RFC 7714 sec. 8.4
+    says the (ROC, SEQ, SSRC) triple is never used twice, which this reads as never with different
+    data. An index never used but behind the highest by less than the window is accepted, because
     pacing may reorder; one behind the window is refused, its history being unknown. Start a new
     index space with ``ctx.rekey`` and different keys.
 
@@ -180,6 +192,7 @@ def _protect(
 ) -> bytes:
     profile = ctx.keys.profile
     header_keys = _header_keys(ctx, encrypted_extensions, cryptex)
+    digest = _input_digest(packet, cryptex, encrypted_extensions)
     if cryptex:
         packet = cx.prepare(packet)
     header = parse_header(packet)
@@ -187,13 +200,24 @@ def _protect(
         raise SrtpError("the packet's SSRC is not the context's")
     if ctx.srtp_packets >= profile.max_srtp_packets:
         raise KeyLifetimeError("the key has protected its maximum number of SRTP packets")
-    roc, index = estimate(ctx.index, header.sequence)
+    roc, index = estimate(ctx.send_index, header.sequence)
+    retransmission = False
     if not ctx.sent.check(index):
-        raise NonceReuseError(
-            f"SRTP index {index:#x} was already protected under this key (or is behind the "
-            "window of indices this sender can vouch for): protecting it again repeats the "
-            "keystream and, for AES-GCM, the IV. Use ctx.rekey() with new keys to start over"
+        behind = ctx.sent.behind(index)
+        # The same input at the same index under the same key gives the same output (a fixed
+        # keystream or IV over the same plaintext), so only a different input is reuse.
+        retransmission = (
+            behind is not None
+            and 0 <= behind < ctx.sent.size
+            and ctx.sent_digests.get(index) == digest
         )
+        if not retransmission:
+            raise NonceReuseError(
+                f"SRTP index {index:#x} was already protected under this key with different "
+                "input (or is behind the window of indices this sender can vouch for): "
+                "protecting it again repeats the keystream and, for AES-GCM, the IV. Use "
+                "ctx.rekey() with new keys to start over"
+            )
     head, payload = packet[: header.header_length], packet[header.header_length :]
     if header_keys is not None:
         head = hdrext.apply(head, header_keys, ctx.ssrc, index, encrypted_extensions)
@@ -205,8 +229,16 @@ def _protect(
     else:
         sealed = head + _crypt(profile, ctx, index, payload)
         out = sealed + _auth_tag(profile, ctx.keys.srtp.authentication_key, sealed, roc)
-    update(ctx.index, roc, header.sequence)
-    ctx.sent.accept(index)
+    update(ctx.send_index, roc, header.sequence)
+    if not retransmission:
+        ctx.sent.accept(index)
+        ctx.sent_digests[index] = digest
+        if len(ctx.sent_digests) > 2 * ctx.sent.size:
+            ctx.sent_digests = {
+                i: d
+                for i, d in ctx.sent_digests.items()
+                if (behind := ctx.sent.behind(i)) is not None and 0 <= behind < ctx.sent.size
+            }
     ctx.srtp_packets += 1
     return out
 
